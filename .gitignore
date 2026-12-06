@@ -1,0 +1,8 @@
+__pycache__/
+.ipynb_checkpoints/
+
+# IBKR / NYMEX market data: licensed, not for redistribution
+data/raw/ibkr_*.csv
+# result files that contain futures price levels
+results/episodes.csv
+results/weekly_panel.csv

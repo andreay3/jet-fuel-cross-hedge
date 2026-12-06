@@ -1,0 +1,255 @@
+"""Jet fuel cross-hedge ratio with NYMEX HO futures: 6-month buy-and-hold hedge episodes.
+
+Each episode starts on the first trading day of a month (t0), buys the nearest HO contract whose
+last trading day (LTD) is after t1 = t0 + H plus a buffer, and holds that one contract to t1.
+No rolling, so no roll jumps.
+
+  Regression A (primary):  dS_i = a + h dF_i + e_i         episode-level $ changes, HAC SEs
+  Regression B (secondary): dS_it = a + h dF_it + g dF_it*DTE_it + e_it
+                            weekly changes inside episodes, SEs clustered by calendar week;
+                            plus h estimated separately in DTE buckets.
+
+Helper functions for cross_hedge.ipynb (data loading, episode construction, regressions, plots).
+
+Inputs (data/raw/)
+  EER_EPJK_PF4_RGC_DPGd.xls   EIA Gulf Coast jet fuel spot
+  ibkr_ho_contracts.csv       IBKR individual HO contracts, one column per contract (HOF5 ...)
+                              (download with fetch_ibkr_contracts(); not in the repo)
+  ibkr_<contract>_full.csv    optional longer history for a contract (e.g. ibkr_HOF5_full.csv)
+  or any CSV passed to load_contracts(), columns named like HOF5 / HOZ26
+Outputs are written to results/ by the notebook.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from pandas.tseries.holiday import USFederalHolidayCalendar
+from pandas.tseries.offsets import CustomBusinessDay, CustomBusinessMonthEnd
+
+ROOT = Path(__file__).resolve().parent
+RAW, RES = ROOT / "data" / "raw", ROOT / "results"
+GAL_PER_CONTRACT = 42_000
+MONTH_CODES = "FGHJKMNQUVXZ"
+CAL = USFederalHolidayCalendar()
+BDAY = CustomBusinessDay(calendar=CAL)
+
+# reference palette (light mode)
+BLUE, ORANGE, TEXT, TEXT2, GRID = "#257de0", "#f47230", "#191919", "#666666", "#e6e6e6"
+
+
+# ------------------------------------------------------------------ data
+def last_trading_day(code: str) -> pd.Timestamp:
+    """HO LTD = last business day of the month before the delivery month. Code like HOF5 or HOF25."""
+    month = MONTH_CODES.index(code[2]) + 1
+    yy = code[3:]
+    year = 2020 + int(yy) if len(yy) == 1 else 2000 + int(yy)
+    prev_month_end = pd.Timestamp(year, month, 1) - pd.Timedelta(days=1)
+    return CustomBusinessMonthEnd(calendar=CAL).rollback(prev_month_end)
+
+
+def required_contract(after: pd.Timestamp) -> tuple[str, pd.Timestamp]:
+    """Nearest HO contract (by the exchange calendar, not by what's in the data) with LTD > after."""
+    m = pd.Timestamp(after.year, after.month, 1)
+    while True:
+        delivery = m + pd.DateOffset(months=1)
+        code = f"HO{MONTH_CODES[delivery.month - 1]}{delivery.year % 100:02d}"
+        ltd = last_trading_day(code)
+        if ltd > after:
+            return code, ltd
+        m += pd.DateOffset(months=1)
+
+
+def find_column(F: pd.DataFrame, code: str) -> str | None:
+    """Accept HOF25 or IBKR-style HOF5 column names (single-digit year, assumed 2020s)."""
+    short = code[:3] + code[-1]
+    if code in F.columns:
+        return code
+    if short in F.columns and code[3] == "2":
+        return short
+    return None
+
+
+def load_jet() -> pd.Series:
+    df = pd.read_excel(RAW / "EER_EPJK_PF4_RGC_DPGd.xls", sheet_name="Data 1", skiprows=2).dropna()
+    s = df.set_index(pd.to_datetime(df.iloc[:, 0]))[df.columns[1]].astype(float)
+    return s.sort_index().rename("S")
+
+
+def load_contracts(path: Path | None) -> pd.DataFrame:
+    if path:
+        return pd.read_csv(path, index_col=0, parse_dates=True).sort_index()
+    ctr = pd.read_csv(RAW / "ibkr_ho_contracts.csv", index_col=0, parse_dates=True)
+    for full in RAW.glob("ibkr_*_full.csv"):                     # longer history for a contract
+        s = pd.read_csv(full, index_col=0, parse_dates=True).iloc[:, 0]
+        code = full.stem.split("_")[1]
+        ctr = ctr.drop(columns=code, errors="ignore").join(s.rename(code), how="outer")
+    ctr.index = pd.to_datetime(ctr.index).normalize()
+    return ctr.sort_index()
+
+
+# ------------------------------------------------------------------ episodes
+def build_episodes(S: pd.Series, F: pd.DataFrame, months: int, buffer_bd: int):
+    common = S.index.intersection(F.index)                       # dates with spot and some futures
+    starts = pd.Series(common, index=common).groupby(common.to_period("M")).first()
+
+    episodes, weekly, missing = [], [], []
+    for t0 in starts:
+        t1_target = t0 + pd.DateOffset(months=months)
+        if t1_target > common[-1]:
+            break
+        code, ltd_c = required_contract(t1_target + buffer_bd * BDAY)
+        c = find_column(F, code)
+        if c is None:
+            missing.append((t0.date(), code))
+            continue
+        ltd = {c: ltd_c}
+        both = pd.concat([S, F[c].rename("F")], axis=1).dropna().loc[t0:t1_target]
+        if both.empty or both.index[0] != t0:
+            print(f"  skip {t0.date()}: no {c} price on t0")
+            continue
+        t1 = both.index[-1]                                      # last common date on/before t0+H
+        if (t1_target - t1).days > 7:
+            print(f"  skip {t0.date()}: {c} data ends {t1.date()}, before t0+H")
+            continue
+        episodes.append(dict(t0=t0, t1=t1, contract=c, ltd=ltd[c],
+                             S0=both.S.iloc[0], S1=both.S.iloc[-1], F0=both.F.iloc[0], F1=both.F.iloc[-1]))
+
+        # weekly sub-sample: last common date of each Fri-ending week, plus t0 as the anchor
+        wk = both.groupby(both.index.to_period("W-FRI")).tail(1)
+        wk = pd.concat([both.iloc[[0]], wk]).loc[lambda d: ~d.index.duplicated()]
+        for (ta, ra), (tb, rb) in zip(wk.iloc[:-1].iterrows(), wk.iloc[1:].iterrows()):
+            weekly.append(dict(t0=t0, date=tb, contract=c, dS=rb.S - ra.S, dF=rb.F - ra.F,
+                               DTE=(ltd[c] - tb).days, delivery_month=c[2]))
+
+    if missing:
+        print(f"  skipped {len(missing)} start months with no prices for the required contract "
+              f"({missing[0][0]} {missing[0][1]} ... {missing[-1][0]} {missing[-1][1]})")
+    ep = pd.DataFrame(episodes)
+    ep["dS"], ep["dF"] = ep.S1 - ep.S0, ep.F1 - ep.F0
+    return ep, pd.DataFrame(weekly)
+
+
+# ------------------------------------------------------------------ regressions
+def regression_a(ep: pd.DataFrame, lags: int):
+    fit = sm.OLS(ep.dS, sm.add_constant(ep.dF)).fit(cov_type="HAC", cov_kwds={"maxlags": lags})
+    return fit, pd.DataFrame([{"h": fit.params["dF"], "HAC_SE": fit.bse["dF"],
+                               "CI95_low": fit.conf_int().loc["dF", 0], "CI95_high": fit.conf_int().loc["dF", 1],
+                               "alpha": fit.params["const"], "R2": fit.rsquared, "N_episodes": int(fit.nobs),
+                               "HAC_lags": lags}])
+
+
+def regression_b(wk: pd.DataFrame, bucket_days: int):
+    wk = wk.assign(dF_DTE=wk.dF * wk.DTE)
+    groups = pd.factorize(wk.date)[0]
+    fit = smf.ols("dS ~ dF + dF_DTE", wk).fit(cov_type="cluster", cov_kwds={"groups": groups})
+
+    edges = np.arange(0, wk.DTE.max() + bucket_days, bucket_days)
+    wk["bucket"] = pd.cut(wk.DTE, edges, right=False)
+    rows = []
+    for b, g in wk.groupby("bucket", observed=True):
+        if len(g) < 15:
+            continue
+        f = smf.ols("dS ~ dF", g).fit(cov_type="cluster", cov_kwds={"groups": pd.factorize(g.date)[0]})
+        rows.append(dict(DTE_from=int(b.left), DTE_to=int(b.right), h=f.params["dF"], SE=f.bse["dF"],
+                         R2=f.rsquared, n_weeks=len(g), n_dates=g.date.nunique()))
+    return fit, pd.DataFrame(rows)
+
+
+# ------------------------------------------------------------------ plots
+def _style(ax):
+    for s in ("top", "right"):
+        ax.spines[s].set_visible(False)
+    for s in ("left", "bottom"):
+        ax.spines[s].set_color(TEXT2)
+    ax.grid(color=GRID, lw=0.8)
+    ax.set_axisbelow(True)
+    ax.tick_params(colors=TEXT2, length=0)
+
+
+def plot_scatter(ep, fit, path):
+    fig, ax = plt.subplots(figsize=(7.5, 6))
+    ax.scatter(ep.dF, ep.dS, s=42, color=BLUE, edgecolor="white", lw=1.2, zorder=3)
+    x = np.linspace(ep.dF.min(), ep.dF.max(), 50)
+    ax.plot(x, fit.params["const"] + fit.params["dF"] * x, color=TEXT, lw=1.5, zorder=2)
+    lim = max(ep.dF.abs().max(), ep.dS.abs().max()) * 1.1
+    ax.plot([-lim, lim], [-lim, lim], color=TEXT2, lw=0.8, ls=(0, (3, 3)), zorder=1)
+    ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim)
+    ax.axhline(0, color=TEXT2, lw=0.6); ax.axvline(0, color=TEXT2, lw=0.6)
+    ax.text(0.03, 0.97, f"fit: h = {fit.params['dF']:.3f}  (HAC SE {fit.bse['dF']:.3f})\n"
+            f"R² = {fit.rsquared:.3f},  N = {int(fit.nobs)} episodes\ndashed: h = 1",
+            transform=ax.transAxes, va="top", fontsize=9, color=TEXT)
+    resid = (ep.dS - fit.fittedvalues).abs()
+    for _, r in ep.loc[resid.nlargest(3).index].iterrows():          # label the 3 biggest misses
+        if True:
+            ax.annotate(r.t0.strftime("%b %y"), (r.dF, r.dS), xytext=(5, 3), textcoords="offset points",
+                        fontsize=8, color=TEXT2)
+    ax.set_xlabel("Δ HO futures, same contract, t0 -> t0+6m  ($/gal)", color=TEXT2)
+    ax.set_ylabel("Δ jet fuel spot, t0 -> t0+6m  ($/gal)", color=TEXT2)
+    ax.set_title("Regression A: 6-month buy-and-hold hedge episodes", loc="left", color=TEXT, fontsize=12)
+    _style(ax)
+    fig.savefig(path, dpi=150, bbox_inches="tight", facecolor="white"); plt.close(fig)
+
+
+def plot_h_vs_dte(fit_b, buckets, path):
+    fig, ax = plt.subplots(figsize=(8, 5))
+    mid = (buckets.DTE_from + buckets.DTE_to) / 2
+    ax.errorbar(mid, buckets.h, yerr=1.96 * buckets.SE, fmt="o", ms=7, color=BLUE, ecolor=BLUE,
+                elinewidth=1.5, capsize=0, mec="white", mew=1.2, zorder=3, label="h by DTE bucket (±95% CI)")
+    x = np.linspace(0, buckets.DTE_to.max(), 100)
+    ax.plot(x, fit_b.params["dF"] + fit_b.params["dF_DTE"] * x, color=ORANGE, lw=2, zorder=2,
+            label=f"pooled: h + g·DTE  (g = {fit_b.params['dF_DTE']*30:+.3f} per 30 days)")
+    ax.axhline(1, color=TEXT2, lw=0.8, ls=(0, (3, 3)))
+    ax.set_xlabel("days to the contract's last trading day", color=TEXT2)
+    ax.set_ylabel("hedge ratio (weekly $ changes)", color=TEXT2)
+    ax.set_title("Regression B: hedge ratio vs contract maturity", loc="left", color=TEXT, fontsize=12)
+    ax.legend(frameon=False, fontsize=9, loc="lower left", labelcolor=TEXT)
+    ax.invert_xaxis()                                            # time runs left -> right toward expiry
+    _style(ax)
+    fig.savefig(path, dpi=150, bbox_inches="tight", facecolor="white"); plt.close(fig)
+
+
+# ------------------------------------------------------------------ data download (IBKR)
+def fetch_ibkr_contracts(host: str = "127.0.0.1", port: int = 4002, client_id: int = 21,
+                         first: str = "2025-01", months_ahead: int = 3) -> None:
+    """Download daily closes for every HO contract IBKR still has and write the two CSVs in data/raw/.
+
+    Needs TWS / IB Gateway running with API access and NYMEX market data permissions.
+    IBKR only keeps contracts that expired within the last ~2 years, so the earliest contracts
+    available move forward over time.
+    """
+    from ib_async import IB, Future, util
+
+    ib = IB()
+    ib.connect(host, port, clientId=client_id, timeout=15)
+    try:
+        def bars(contract, duration):
+            ltd = pd.Timestamp(contract.lastTradeDateOrContractMonth)
+            end = "" if ltd > pd.Timestamp.now() else contract.lastTradeDateOrContractMonth + " 23:59:59 US/Eastern"
+            b = ib.reqHistoricalData(contract, endDateTime=end, durationStr=duration, barSizeSetting="1 day",
+                                     whatToShow="TRADES", useRTH=False, formatDate=1)
+            s = util.df(b).set_index("date")["close"] if b else pd.Series(dtype=float)
+            s.index = pd.to_datetime(s.index)
+            return s
+
+        out, oldest = {}, None
+        last = pd.Timestamp.now().to_period("M") + months_ahead
+        for p in pd.period_range(first, last, freq="M"):
+            q = [c for c in ib.qualifyContracts(Future("HO", p.strftime("%Y%m"), "NYMEX", includeExpired=True)) if c]
+            if not q:
+                continue
+            s = bars(q[0], "1 Y")
+            if not s.empty:
+                out[q[0].localSymbol] = s
+                oldest = oldest or q[0]
+            print(q[0].localSymbol, len(s))
+        RAW.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(out).sort_index().to_csv(RAW / "ibkr_ho_contracts.csv")
+        if oldest is not None:                                   # oldest contract's full history
+            bars(oldest, "5 Y").rename(oldest.localSymbol).to_csv(RAW / f"ibkr_{oldest.localSymbol}_full.csv")
+    finally:
+        ib.disconnect()
