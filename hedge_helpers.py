@@ -253,3 +253,38 @@ def fetch_ibkr_contracts(host: str = "127.0.0.1", port: int = 4002, client_id: i
             bars(oldest, "5 Y").rename(oldest.localSymbol).to_csv(RAW / f"ibkr_{oldest.localSymbol}_full.csv")
     finally:
         ib.disconnect()
+
+
+def fetch_ibkr_futures(symbol: str, exchange: str = "CBOT", host: str = "127.0.0.1", port: int = 4002,
+                       client_id: int = 22, duration: str = "2 Y") -> None:
+    """Download daily closes for every contract of `symbol` that IBKR still lists (expired ones included).
+
+    Writes data/raw/ibkr_<symbol>_contracts.csv (one column per contract, prices as IBKR quotes them)
+    and data/raw/ibkr_<symbol>_ltd.csv (each contract's last trading day and multiplier).
+    """
+    from ib_async import IB, Future, util
+
+    ib = IB()
+    ib.connect(host, port, clientId=client_id, timeout=15)
+    try:
+        details = ib.reqContractDetails(Future(symbol, exchange=exchange, includeExpired=True))
+        details = sorted(details, key=lambda d: d.contract.lastTradeDateOrContractMonth)
+        prices, meta = {}, []
+        for d in details:
+            c = d.contract
+            ltd = pd.Timestamp(c.lastTradeDateOrContractMonth)
+            end = "" if ltd > pd.Timestamp.now() else c.lastTradeDateOrContractMonth + " 23:59:59 US/Central"
+            bars = ib.reqHistoricalData(c, endDateTime=end, durationStr=duration, barSizeSetting="1 day",
+                                        whatToShow="TRADES", useRTH=False, formatDate=1)
+            if bars:
+                s = util.df(bars).set_index("date")["close"]
+                s.index = pd.to_datetime(s.index)
+                prices[c.localSymbol] = s
+            meta.append({"contract": c.localSymbol, "ltd": ltd.date(), "multiplier": c.multiplier,
+                         "bars": len(bars or [])})
+            print(c.localSymbol, ltd.date(), len(bars or []))
+        RAW.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(prices).sort_index().to_csv(RAW / f"ibkr_{symbol}_contracts.csv")
+        pd.DataFrame(meta).to_csv(RAW / f"ibkr_{symbol}_ltd.csv", index=False)
+    finally:
+        ib.disconnect()
