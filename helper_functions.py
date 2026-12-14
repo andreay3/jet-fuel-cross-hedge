@@ -15,12 +15,12 @@ Functions
     build_trades(S, F, months, buffer_bd)   one buy-and-hold trade per month + weekly changes
   Regressions
     regression_hold_contract_over_life(trades, lags)
-                                        regression A: hedge ratio for a 6-month hedge with no rebalancing
+                                        hedge ratio for a 6-month hedge with no rebalancing
     regression_DTE_impact_on_hedgeratio(wk, bucket_days)
-                                        regression B: hedge ratio by days-to-expiry bucket, from weekly changes
+                                        hedge ratio by days-to-expiry bucket, from weekly changes
   Plots
-    plot_scatter(trades, fit)           regression A scatter
-    plot_h_vs_dte(buckets)              regression B: hedge ratio by days to expiry
+    plot_scatter(trades, fit)           6-month hedge: spot change vs futures change per trade
+    plot_h_vs_dte(buckets)              hedge ratio by days-to-expiry bucket
   IBKR download (needs TWS / IB Gateway)
     fetch_ibkr_contracts(...)           all HO contracts -> data/raw/ibkr_ho_contracts.csv
     fetch_ibkr_futures(symbol, ...)     all contracts of any futures symbol -> data/raw/ibkr_<symbol>_*.csv
@@ -371,7 +371,7 @@ def _style(ax):
 
 
 def plot_scatter(trades, fit):
-    """Show the regression A chart in the notebook: spot change vs futures change per trade.
+    """Show the 6-month hedge chart in the notebook: spot change vs futures change per trade.
 
     Draws one dot per trade and the fitted line, and labels the 3 trades the fit misses most. Saves nothing to disk.
 
@@ -381,15 +381,17 @@ def plot_scatter(trades, fit):
     Returns:
         nothing; displays the chart.
     Example:
-        fit_a, table_a = regression_hold_contract_over_life(trades, lags=6)
-        plot_scatter(trades, fit_a)
+        fit_6m, table_6m = regression_hold_contract_over_life(trades, lags=6)
+        plot_scatter(trades, fit_6m)
     """
     fig, ax = plt.subplots(figsize=(7.5, 6))
     ax.scatter(trades.dF, trades.dS, s=42, color=BLUE, edgecolor="white", lw=1.2, zorder=3)
     x = np.linspace(trades.dF.min(), trades.dF.max(), 50)
     ax.plot(x, fit.params["const"] + fit.params["dF"] * x, color=TEXT, lw=1.5, zorder=2)
-    lim = max(trades.dF.abs().max(), trades.dS.abs().max()) * 1.1
-    ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim)
+    for v, set_lim in ((trades.dF, ax.set_xlim), (trades.dS, ax.set_ylim)):     # fit each axis to the data
+        lo, hi = min(v.min(), 0), max(v.max(), 0)
+        pad = 0.08 * (hi - lo)
+        set_lim(lo - pad, hi + pad)
     ax.axhline(0, color=TEXT2, lw=0.6); ax.axvline(0, color=TEXT2, lw=0.6)
     ax.text(0.03, 0.97, f"fit: h = {fit.params['dF']:.3f}  (HAC SE {fit.bse['dF']:.3f})\n"
             f"R² = {fit.rsquared:.3f},  N = {int(fit.nobs)} trades",
@@ -401,13 +403,13 @@ def plot_scatter(trades, fit):
                         fontsize=8, color=TEXT2)
     ax.set_xlabel("Δ HO futures, same contract, t0 -> t0+6m  ($/gal)", color=TEXT2)
     ax.set_ylabel("Δ jet fuel spot, t0 -> t0+6m  ($/gal)", color=TEXT2)
-    ax.set_title("Regression A: 6-month buy-and-hold hedge trades", loc="left", color=TEXT, fontsize=12)
+    ax.set_title("6-month buy-and-hold hedge: change per trade", loc="left", color=TEXT, fontsize=12)
     _style(ax)
     plt.show()
 
 
 def plot_h_vs_dte(buckets):
-    """Show the regression B chart in the notebook: hedge ratio against days to expiry.
+    """Show the days-to-expiry chart in the notebook: hedge ratio for each DTE bucket.
 
     Draws each bucket's h with its 95% CI and a dashed h = 1 line.
     Days to expiry run right to left, so time moves toward expiry. Saves nothing to disk.
@@ -425,7 +427,7 @@ def plot_h_vs_dte(buckets):
     ax.axhline(1, color=TEXT2, lw=0.8, ls=(0, (3, 3)))
     ax.set_xlabel("days to the contract's last trading day", color=TEXT2)
     ax.set_ylabel("hedge ratio (weekly $ changes)", color=TEXT2)
-    ax.set_title("Regression B: hedge ratio vs contract maturity", loc="left", color=TEXT, fontsize=12)
+    ax.set_title("Hedge ratio by days to expiry (weekly changes)", loc="left", color=TEXT, fontsize=12)
     ax.legend(frameon=False, fontsize=9, loc="lower left", labelcolor=TEXT)
     ax.invert_xaxis()                                            # time runs left -> right toward expiry
     _style(ax)

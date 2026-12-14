@@ -3,8 +3,8 @@
 Estimates the minimum-variance hedge ratio for hedging U.S. Gulf Coast jet fuel spot with NYMEX
 heating oil / ULSD futures (HO), for a 6-month buy-and-hold hedge in a single contract (no rolling).
 
-- `cross_hedge.ipynb`: the analysis (hedge trades, regression A on 6-month changes, regression B on
-  weekly changes vs days to expiry, caveats)
+- `cross_hedge.ipynb`: the analysis (hedge trades, the hedge ratio for a 6-month hedge, the hedge ratio by
+  days to expiry from weekly changes, caveats)
 - `archive/` (archived, no longer maintained): z-score mean-reversion backtests on micro futures spreads,
   using IBKR individual contracts
   - `ag_spreads/grains_spread_backtest.ipynb`: CBOT Micro Wheat (MZW) vs Micro Corn (MZC), 1 against 1
