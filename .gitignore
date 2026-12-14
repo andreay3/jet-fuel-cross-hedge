@@ -3,6 +3,7 @@ __pycache__/
 
 # IBKR / NYMEX market data: licensed, not for redistribution
 data/raw/ibkr_*.csv
-# result files that contain futures price levels
-results/episodes.csv
-results/weekly_panel.csv
+
+# paper-trading bookkeeping (account state)
+energy_spreads/paper_state.json
+energy_spreads/paper_log.csv

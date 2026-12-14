@@ -9,15 +9,37 @@ No rolling, so no roll jumps.
                             weekly changes inside episodes, SEs clustered by calendar week;
                             plus h estimated separately in DTE buckets.
 
-Helper functions for cross_hedge.ipynb (data loading, episode construction, regressions, plots).
+Shared helper functions for the notebooks in this repo. cross_hedge.ipynb uses all of them;
+spread_backtest.ipynb uses the loaders and last_trading_day(); the spread backtests in
+energy_spreads/ and archive/ag_spreads/ use RAW and fetch_ibkr_futures().
+
+Functions
+  Contract calendar
+    last_trading_day(code)            last trading day of an HO contract, e.g. HOF5
+    required_contract(after)          nearest HO contract that is still trading after a date
+    find_column(F, code)              find a contract's column whatever the year format (HOF25 / HOF5)
+  Data loading
+    load_jet()                        EIA Gulf Coast jet fuel spot, daily $/gal
+    load_contracts(path)              HO prices, one column per contract
+  Hedge episodes
+    build_episodes(S, F, months, buffer_bd)   one buy-and-hold episode per month + weekly panel
+  Regressions
+    regression_a(ep, lags)            hedge ratio from episode changes, HAC standard errors
+    regression_b(wk, bucket_days)     hedge ratio vs days to expiry, from weekly changes
+  Plots (shown in the notebook)
+    plot_scatter(ep, fit)             regression A scatter
+    plot_h_vs_dte(fit_b, buckets)     regression B: hedge ratio by days to expiry
+  IBKR download (needs TWS / IB Gateway)
+    fetch_ibkr_contracts(...)         all HO contracts -> data/raw/ibkr_ho_contracts.csv
+    fetch_ibkr_futures(symbol, ...)   all contracts of any futures symbol -> data/raw/ibkr_<symbol>_*.csv
 
 Inputs (data/raw/)
-  EER_EPJK_PF4_RGC_DPGd.xls   EIA Gulf Coast jet fuel spot
+  eia_gulf_coast_jet_fuel_spot_daily.xls   EIA Gulf Coast jet fuel spot, $/gal (EIA series EER_EPJK_PF4_RGC_DPG)
   ibkr_ho_contracts.csv       IBKR individual HO contracts, one column per contract (HOF5 ...)
                               (download with fetch_ibkr_contracts(); not in the repo)
   ibkr_<contract>_full.csv    optional longer history for a contract (e.g. ibkr_HOF5_full.csv)
   or any CSV passed to load_contracts(), columns named like HOF5 / HOZ26
-Outputs are written to results/ by the notebook.
+Results are shown in the notebook only; nothing is written to disk.
 """
 from __future__ import annotations
 
@@ -32,7 +54,7 @@ from pandas.tseries.holiday import USFederalHolidayCalendar
 from pandas.tseries.offsets import CustomBusinessDay, CustomBusinessMonthEnd
 
 ROOT = Path(__file__).resolve().parent
-RAW, RES = ROOT / "data" / "raw", ROOT / "results"
+RAW = ROOT / "data" / "raw"
 GAL_PER_CONTRACT = 42_000
 MONTH_CODES = "FGHJKMNQUVXZ"
 CAL = USFederalHolidayCalendar()
@@ -75,12 +97,21 @@ def find_column(F: pd.DataFrame, code: str) -> str | None:
 
 
 def load_jet() -> pd.Series:
-    df = pd.read_excel(RAW / "EER_EPJK_PF4_RGC_DPGd.xls", sheet_name="Data 1", skiprows=2).dropna()
+    """Load the EIA U.S. Gulf Coast jet fuel spot price from data/raw/.
+
+    Returns a daily Series named "S" in $/gal, indexed by date, oldest first.
+    """
+    df = pd.read_excel(RAW / "eia_gulf_coast_jet_fuel_spot_daily.xls", sheet_name="Data 1", skiprows=2).dropna()
     s = df.set_index(pd.to_datetime(df.iloc[:, 0]))[df.columns[1]].astype(float)
     return s.sort_index().rename("S")
 
 
 def load_contracts(path: Path | None) -> pd.DataFrame:
+    """Load HO futures daily closes, one column per contract (e.g. HOF5, HOG5), indexed by date.
+
+    path: a CSV in that layout to use instead. If None, reads data/raw/ibkr_ho_contracts.csv and
+    replaces any contract that also has an ibkr_<contract>_full.csv with that longer history.
+    """
     if path:
         return pd.read_csv(path, index_col=0, parse_dates=True).sort_index()
     ctr = pd.read_csv(RAW / "ibkr_ho_contracts.csv", index_col=0, parse_dates=True)
@@ -94,6 +125,19 @@ def load_contracts(path: Path | None) -> pd.DataFrame:
 
 # ------------------------------------------------------------------ episodes
 def build_episodes(S: pd.Series, F: pd.DataFrame, months: int, buffer_bd: int):
+    """Build one buy-and-hold hedge episode per calendar month.
+
+    Each episode starts on the month's first date with both spot and futures prices (t0), holds the
+    contract given by required_contract() for `months` months (to t1), and never rolls.
+    S: jet fuel spot (from load_jet); F: HO contracts (from load_contracts);
+    months: hedge horizon; buffer_bd: business days required between t1 and the contract's LTD.
+    Episodes whose contract has no prices are skipped, with a printed note.
+
+    Returns (ep, weekly):
+      ep      one row per episode: t0, t1, contract, ltd, S0, S1, F0, F1, dS, dF ($/gal changes)
+      weekly  Friday-to-Friday changes inside each episode: t0, date, contract, dS, dF,
+              DTE (days to the contract's LTD), delivery_month
+    """
     common = S.index.intersection(F.index)                       # dates with spot and some futures
     starts = pd.Series(common, index=common).groupby(common.to_period("M")).first()
 
@@ -136,6 +180,12 @@ def build_episodes(S: pd.Series, F: pd.DataFrame, months: int, buffer_bd: int):
 
 # ------------------------------------------------------------------ regressions
 def regression_a(ep: pd.DataFrame, lags: int):
+    """Regression A: dS = a + h*dF over the episodes, with Newey-West (HAC) standard errors.
+
+    ep: episodes from build_episodes(); lags: HAC lags (episodes overlap, so their errors are correlated).
+    Returns (fit, table): the statsmodels result and a one-row summary with h, HAC_SE, 95% CI,
+    alpha, R2, N_episodes and HAC_lags.
+    """
     fit = sm.OLS(ep.dS, sm.add_constant(ep.dF)).fit(cov_type="HAC", cov_kwds={"maxlags": lags})
     return fit, pd.DataFrame([{"h": fit.params["dF"], "HAC_SE": fit.bse["dF"],
                                "CI95_low": fit.conf_int().loc["dF", 0], "CI95_high": fit.conf_int().loc["dF", 1],
@@ -144,6 +194,15 @@ def regression_a(ep: pd.DataFrame, lags: int):
 
 
 def regression_b(wk: pd.DataFrame, bucket_days: int):
+    """Regression B: how the hedge ratio changes with days to expiry, from weekly changes.
+
+    Fits dS = a + h*dF + g*dF*DTE pooled over all weeks, then dS = a + h*dF separately in DTE buckets
+    `bucket_days` wide (buckets with fewer than 15 weeks are dropped). Standard errors are clustered by
+    date, since episodes that overlap share the same weeks.
+    wk: the weekly panel from build_episodes().
+    Returns (fit, buckets): the pooled statsmodels result, and one row per bucket with
+    DTE_from, DTE_to, h, SE, R2, n_weeks, n_dates.
+    """
     wk = wk.assign(dF_DTE=wk.dF * wk.DTE)
     groups = pd.factorize(wk.date)[0]
     fit = smf.ols("dS ~ dF + dF_DTE", wk).fit(cov_type="cluster", cov_kwds={"groups": groups})
@@ -162,6 +221,7 @@ def regression_b(wk: pd.DataFrame, bucket_days: int):
 
 # ------------------------------------------------------------------ plots
 def _style(ax):
+    """Shared chart style: no top/right border, light grid, grey axes and ticks."""
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
     for s in ("left", "bottom"):
@@ -171,7 +231,12 @@ def _style(ax):
     ax.tick_params(colors=TEXT2, length=0)
 
 
-def plot_scatter(ep, fit, path):
+def plot_scatter(ep, fit):
+    """Show the regression A chart: spot change vs futures change per episode.
+
+    Draws the fitted line, a dashed h = 1 line for reference, and labels the 3 episodes
+    the fit misses most. ep, fit: from build_episodes() and regression_a().
+    """
     fig, ax = plt.subplots(figsize=(7.5, 6))
     ax.scatter(ep.dF, ep.dS, s=42, color=BLUE, edgecolor="white", lw=1.2, zorder=3)
     x = np.linspace(ep.dF.min(), ep.dF.max(), 50)
@@ -192,10 +257,15 @@ def plot_scatter(ep, fit, path):
     ax.set_ylabel("Δ jet fuel spot, t0 -> t0+6m  ($/gal)", color=TEXT2)
     ax.set_title("Regression A: 6-month buy-and-hold hedge episodes", loc="left", color=TEXT, fontsize=12)
     _style(ax)
-    fig.savefig(path, dpi=150, bbox_inches="tight", facecolor="white"); plt.close(fig)
+    plt.show()
 
 
-def plot_h_vs_dte(fit_b, buckets, path):
+def plot_h_vs_dte(fit_b, buckets):
+    """Show the regression B chart: hedge ratio against days to expiry.
+
+    Draws each bucket's h with its 95% CI, the pooled h + g*DTE line, and a dashed h = 1 line.
+    Days to expiry run right to left, so time moves toward expiry. fit_b, buckets: from regression_b().
+    """
     fig, ax = plt.subplots(figsize=(8, 5))
     mid = (buckets.DTE_from + buckets.DTE_to) / 2
     ax.errorbar(mid, buckets.h, yerr=1.96 * buckets.SE, fmt="o", ms=7, color=BLUE, ecolor=BLUE,
@@ -210,7 +280,7 @@ def plot_h_vs_dte(fit_b, buckets, path):
     ax.legend(frameon=False, fontsize=9, loc="lower left", labelcolor=TEXT)
     ax.invert_xaxis()                                            # time runs left -> right toward expiry
     _style(ax)
-    fig.savefig(path, dpi=150, bbox_inches="tight", facecolor="white"); plt.close(fig)
+    plt.show()
 
 
 # ------------------------------------------------------------------ data download (IBKR)
