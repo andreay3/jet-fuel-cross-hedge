@@ -2,8 +2,8 @@
 
 Run once per trading day, after the NYMEX daily close (17:00 ET); 17:15 ET or later is safest:
 
-    python energy_spreads/paper_trade.py              # dry run: shows the decision and orders, sends nothing
-    python energy_spreads/paper_trade.py --transmit   # sends the orders to the paper account
+    python archive/energy_spreads/paper_trade.py              # dry run: shows the decision and orders, sends nothing
+    python archive/energy_spreads/paper_trade.py --transmit   # sends the orders to the paper account
 
 Rules (same as gasoline_diesel_spread_backtest.ipynb with its default settings):
   spread = (MRB front - MHO front) x 100, cents/gal;  z = (spread - mean) / std over the previous WINDOW days

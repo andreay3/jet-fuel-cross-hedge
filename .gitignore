@@ -5,5 +5,5 @@ __pycache__/
 data/raw/ibkr_*.csv
 
 # paper-trading bookkeeping (account state)
-energy_spreads/paper_state.json
-energy_spreads/paper_log.csv
+archive/energy_spreads/paper_state.json
+archive/energy_spreads/paper_log.csv
