@@ -1,16 +1,5 @@
-"""Jet fuel cross-hedge ratio with NYMEX HO futures: 6-month buy-and-hold hedge trades.
-
-Each trade starts on the first trading day of a month (t0), buys the nearest HO contract whose
-last trading day (LTD) is after t1 = t0 + H plus a buffer, and holds that one contract to t1.
-No rolling, so no roll jumps.
-
-  Regression A (primary):  dS_i = a + h dF_i + e_i         $ changes per trade, HAC SEs
-  Regression B (secondary): dS_it = a + h dF_it + e_it, fitted separately in each DTE bucket
-                            on weekly changes inside each trade, SEs clustered by week.
-
-Shared helper functions for the notebooks in this repo. cross_hedge.ipynb uses all of them;
-spread_backtest.ipynb uses the loaders and last_trading_day_of_contract(); the spread backtests in
-archive/energy_spreads/ and archive/ag_spreads/ use RAW and fetch_ibkr_futures().
+"""
+Shared helper functions for the notebooks in this repo.
 
 Functions
   Contract calendar
@@ -27,7 +16,7 @@ Functions
                                         regression A: hedge ratio for a 6-month hedge with no rebalancing
     regression_DTE_impact_on_hedgeratio(wk, bucket_days)
                                         regression B: hedge ratio by days-to-expiry bucket, from weekly changes
-  Plots (shown in the notebook)
+  Plots
     plot_scatter(trades, fit)           regression A scatter
     plot_h_vs_dte(buckets)              regression B: hedge ratio by days to expiry
   IBKR download (needs TWS / IB Gateway)
@@ -40,7 +29,6 @@ Inputs (data/raw/)
                               (download with fetch_ibkr_contracts(); not in the repo)
   ibkr_<contract>_full.csv    optional longer history for a contract (e.g. ibkr_HOF5_full.csv)
   or any CSV passed to load_ho_contracts_data(), columns named like HOF5 / HOZ26
-Results are shown in the notebook only; nothing is written to disk.
 """
 from __future__ import annotations
 
