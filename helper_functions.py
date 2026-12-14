@@ -3,6 +3,8 @@ Shared helper functions for the notebooks in this repo.
 
 Functions
   Contract calendar
+    contract_month_of_contract(code)    delivery month of an HO contract, e.g. HOF5 -> Jan 2025
+    first_trading_day_of_contract(code) first trading day of an HO contract (CME listing rule)
     last_trading_day_of_contract(code)  last trading day of an HO contract, e.g. HOF5
     next_contract_after_date(after)     nearest HO contract that is still trading after a date
     find_contract_column(F, code)       find a contract's column whatever the year format (HOF25 / HOF5)
@@ -39,14 +41,32 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
-from pandas.tseries.holiday import USFederalHolidayCalendar
+from pandas.tseries.holiday import (AbstractHolidayCalendar, GoodFriday, Holiday, USLaborDay,
+                                    USMartinLutherKingJr, USMemorialDay, USPresidentsDay,
+                                    USThanksgivingDay, nearest_workday, sunday_to_monday)
 from pandas.tseries.offsets import CustomBusinessDay, CustomBusinessMonthEnd
 
 ROOT = Path(__file__).resolve().parent
 RAW = ROOT / "data" / "raw"
 GAL_PER_CONTRACT = 42_000
 MONTH_CODES = "FGHJKMNQUVXZ"
-CAL = USFederalHolidayCalendar()
+
+
+class CMEHolidayCalendar(AbstractHolidayCalendar):
+    """Approximate NYMEX holiday calendar: U.S. federal holidays, plus Good Friday, minus Columbus Day
+    and Veterans Day (NYMEX trades on both). New Year's Day on a Saturday is not observed on the Friday
+    before (NYMEX trades on 31 December). Checked against CME's last trade dates for HOF27-HOF31."""
+    rules = [
+        Holiday("New Year's Day", month=1, day=1, observance=sunday_to_monday),
+        USMartinLutherKingJr, USPresidentsDay, GoodFriday, USMemorialDay,
+        Holiday("Juneteenth", month=6, day=19, start_date="2022-01-01", observance=nearest_workday),
+        Holiday("Independence Day", month=7, day=4, observance=nearest_workday),
+        USLaborDay, USThanksgivingDay,
+        Holiday("Christmas Day", month=12, day=25, observance=nearest_workday),
+    ]
+
+
+CAL = CMEHolidayCalendar()
 BDAY = CustomBusinessDay(calendar=CAL)
 
 # reference palette (light mode)
@@ -54,11 +74,49 @@ BLUE, ORANGE, TEXT, TEXT2, GRID = "#257de0", "#f47230", "#191919", "#666666", "#
 
 
 # ------------------------------------------------------------------ data
-def last_trading_day_of_contract(code: str) -> pd.Timestamp:
-    """Last trading day of a NYMEX heating oil (HO) contract.
+def contract_month_of_contract(code: str) -> pd.Timestamp:
+    """Delivery month of a NYMEX heating oil (HO) contract.
 
-    HO stops trading on the last business day of the month before the delivery month.
-    U.S. federal holidays stand in for the exchange holiday calendar.
+    Input:
+        code: contract code "HO" + month letter (F=Jan, G=Feb, H=Mar, J=Apr, K=May, M=Jun,
+              N=Jul, Q=Aug, U=Sep, V=Oct, X=Nov, Z=Dec) + year, 1 or 2 digits (1 digit = 2020s).
+    Returns:
+        pd.Timestamp of the first day of the delivery month.
+    Example:
+        contract_month_of_contract("HOF5")    -> 2025-01-01   (January 2025)
+        contract_month_of_contract("HOH27")   -> 2027-03-01   (March 2027)
+    """
+    month = MONTH_CODES.index(code[2]) + 1
+    yy = code[3:]
+    year = 2020 + int(yy) if len(yy) == 1 else 2000 + int(yy)
+    return pd.Timestamp(year, month, 1)
+
+
+def first_trading_day_of_contract(code: str) -> pd.Timestamp:
+    """First trading day of a NYMEX heating oil (HO) contract, from CME's listing pattern.
+
+    CME lists a year of HO contracts on the first business day of December: February of year Y+4
+    through January of year Y+5. So a January contract trades for about 4.1 years and a February
+    contract for about 3.2 years. Checked against CME's first trade dates for HOF27-HOF31.
+
+    Input:
+        code: contract code, as in contract_month_of_contract().
+    Returns:
+        pd.Timestamp of the first trading day.
+    Example:
+        first_trading_day_of_contract("HOF5")    -> 2020-12-01   (listed with Feb 2024 - Jan 2025)
+        first_trading_day_of_contract("HOG27")   -> 2023-12-01   (listed with Feb 2027 - Jan 2028)
+    """
+    delivery = contract_month_of_contract(code)
+    listing_year = delivery.year - (5 if delivery.month == 1 else 4)
+    return pd.Timestamp(listing_year, 12, 1) + 0 * BDAY          # rolls forward to a business day
+
+
+def last_trading_day_of_contract(code: str) -> pd.Timestamp:
+    """Last trading day of a NYMEX heating oil (HO) contract. The final settlement is on the same day.
+
+    HO stops trading on the last business day of the month before the delivery month, using
+    CMEHolidayCalendar. Checked against CME's last trade dates for HOF27-HOF31.
 
     Input:
         code: contract code "HO" + month letter (F=Jan, G=Feb, H=Mar, J=Apr, K=May, M=Jun,
@@ -69,10 +127,7 @@ def last_trading_day_of_contract(code: str) -> pd.Timestamp:
         last_trading_day_of_contract("HOF5")    -> 2024-12-31   (January 2025 contract stops at the end of December)
         last_trading_day_of_contract("HOK25")   -> 2025-04-30   (May 2025 contract)
     """
-    month = MONTH_CODES.index(code[2]) + 1
-    yy = code[3:]
-    year = 2020 + int(yy) if len(yy) == 1 else 2000 + int(yy)
-    prev_month_end = pd.Timestamp(year, month, 1) - pd.Timedelta(days=1)
+    prev_month_end = contract_month_of_contract(code) - pd.Timedelta(days=1)
     return CustomBusinessMonthEnd(calendar=CAL).rollback(prev_month_end)
 
 
@@ -142,7 +197,9 @@ def load_ho_contracts_data(path: Path | None) -> pd.DataFrame:
               ibkr_<contract>_full.csv (e.g. ibkr_HOF5_full.csv) gets that longer history.
     Returns:
         pd.DataFrame: index = date, columns = contract codes (HOF5, HOG5, ...), values = $/gal.
-        A contract is NaN on days it has no price.
+        A contract is NaN on days it has no price. Prices dated after a contract's last trading day
+        are removed: IBKR sometimes returns one extra bar, dated the day after expiry, that repeats
+        the expiry-day close.
     Example:
         load_ho_contracts_data(None)
                         HOF5    HOG5    HOH5   ...
@@ -150,14 +207,18 @@ def load_ho_contracts_data(path: Path | None) -> pd.DataFrame:
             2024-06-04  2.38    2.37    2.35   ...
     """
     if path:
-        return pd.read_csv(path, index_col=0, parse_dates=True).sort_index()
-    ctr = pd.read_csv(RAW / "ibkr_ho_contracts.csv", index_col=0, parse_dates=True)
-    for full in RAW.glob("ibkr_*_full.csv"):                     # longer history for a contract
-        s = pd.read_csv(full, index_col=0, parse_dates=True).iloc[:, 0]
-        code = full.stem.split("_")[1]
-        ctr = ctr.drop(columns=code, errors="ignore").join(s.rename(code), how="outer")
+        ctr = pd.read_csv(path, index_col=0, parse_dates=True)
+    else:
+        ctr = pd.read_csv(RAW / "ibkr_ho_contracts.csv", index_col=0, parse_dates=True)
+        for full in RAW.glob("ibkr_*_full.csv"):                 # longer history for a contract
+            s = pd.read_csv(full, index_col=0, parse_dates=True).iloc[:, 0]
+            code = full.stem.split("_")[1]
+            ctr = ctr.drop(columns=code, errors="ignore").join(s.rename(code), how="outer")
     ctr.index = pd.to_datetime(ctr.index).normalize()
-    return ctr.sort_index()
+    ctr = ctr.sort_index()
+    for code in ctr.columns:                                     # no prices after the last trading day
+        ctr.loc[ctr.index > last_trading_day_of_contract(code), code] = np.nan
+    return ctr.dropna(how="all")
 
 
 # ------------------------------------------------------------------ trades
@@ -312,8 +373,7 @@ def _style(ax):
 def plot_scatter(trades, fit):
     """Show the regression A chart in the notebook: spot change vs futures change per trade.
 
-    Draws one dot per trade, the fitted line, a dashed h = 1 line for reference, and labels
-    the 3 trades the fit misses most. Saves nothing to disk.
+    Draws one dot per trade and the fitted line, and labels the 3 trades the fit misses most. Saves nothing to disk.
 
     Input:
         trades: trades from build_trades().
@@ -329,11 +389,10 @@ def plot_scatter(trades, fit):
     x = np.linspace(trades.dF.min(), trades.dF.max(), 50)
     ax.plot(x, fit.params["const"] + fit.params["dF"] * x, color=TEXT, lw=1.5, zorder=2)
     lim = max(trades.dF.abs().max(), trades.dS.abs().max()) * 1.1
-    ax.plot([-lim, lim], [-lim, lim], color=TEXT2, lw=0.8, ls=(0, (3, 3)), zorder=1)
     ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim)
     ax.axhline(0, color=TEXT2, lw=0.6); ax.axvline(0, color=TEXT2, lw=0.6)
     ax.text(0.03, 0.97, f"fit: h = {fit.params['dF']:.3f}  (HAC SE {fit.bse['dF']:.3f})\n"
-            f"R² = {fit.rsquared:.3f},  N = {int(fit.nobs)} trades\ndashed: h = 1",
+            f"R² = {fit.rsquared:.3f},  N = {int(fit.nobs)} trades",
             transform=ax.transAxes, va="top", fontsize=9, color=TEXT)
     resid = (trades.dS - fit.fittedvalues).abs()
     for _, r in trades.loc[resid.nlargest(3).index].iterrows():          # label the 3 biggest misses
