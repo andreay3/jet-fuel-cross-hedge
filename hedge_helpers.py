@@ -256,12 +256,15 @@ def fetch_ibkr_contracts(host: str = "127.0.0.1", port: int = 4002, client_id: i
 
 
 def fetch_ibkr_futures(symbol: str, exchange: str = "CBOT", host: str = "127.0.0.1", port: int = 4002,
-                       client_id: int = 22, duration: str = "2 Y") -> None:
+                       client_id: int = 22, duration: str = "2 Y", tz: str | None = None) -> None:
     """Download daily closes for every contract of `symbol` that IBKR still lists (expired ones included).
 
     Writes data/raw/ibkr_<symbol>_contracts.csv (one column per contract, prices as IBKR quotes them)
     and data/raw/ibkr_<symbol>_ltd.csv (each contract's last trading day and multiplier).
+    `tz` is the time zone of the end date sent for expired contracts (default: US/Central for CBOT,
+    US/Eastern otherwise). Some Gateway versions reject US/Central (error 10314); pass tz="US/Eastern".
     """
+    tz = tz or ("US/Central" if exchange == "CBOT" else "US/Eastern")
     from ib_async import IB, Future, util
 
     ib = IB()
@@ -273,7 +276,7 @@ def fetch_ibkr_futures(symbol: str, exchange: str = "CBOT", host: str = "127.0.0
         for d in details:
             c = d.contract
             ltd = pd.Timestamp(c.lastTradeDateOrContractMonth)
-            end = "" if ltd > pd.Timestamp.now() else c.lastTradeDateOrContractMonth + " 23:59:59 US/Central"
+            end = "" if ltd > pd.Timestamp.now() else c.lastTradeDateOrContractMonth + f" 23:59:59 {tz}"
             bars = ib.reqHistoricalData(c, endDateTime=end, durationStr=duration, barSizeSetting="1 day",
                                         whatToShow="TRADES", useRTH=False, formatDate=1)
             if bars:
