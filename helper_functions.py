@@ -1,44 +1,45 @@
-"""Jet fuel cross-hedge ratio with NYMEX HO futures: 6-month buy-and-hold hedge episodes.
+"""Jet fuel cross-hedge ratio with NYMEX HO futures: 6-month buy-and-hold hedge trades.
 
-Each episode starts on the first trading day of a month (t0), buys the nearest HO contract whose
+Each trade starts on the first trading day of a month (t0), buys the nearest HO contract whose
 last trading day (LTD) is after t1 = t0 + H plus a buffer, and holds that one contract to t1.
 No rolling, so no roll jumps.
 
-  Regression A (primary):  dS_i = a + h dF_i + e_i         episode-level $ changes, HAC SEs
-  Regression B (secondary): dS_it = a + h dF_it + g dF_it*DTE_it + e_it
-                            weekly changes inside episodes, SEs clustered by calendar week;
-                            plus h estimated separately in DTE buckets.
+  Regression A (primary):  dS_i = a + h dF_i + e_i         $ changes per trade, HAC SEs
+  Regression B (secondary): dS_it = a + h dF_it + e_it, fitted separately in each DTE bucket
+                            on weekly changes inside each trade, SEs clustered by week.
 
 Shared helper functions for the notebooks in this repo. cross_hedge.ipynb uses all of them;
-spread_backtest.ipynb uses the loaders and last_trading_day(); the spread backtests in
+spread_backtest.ipynb uses the loaders and last_trading_day_of_contract(); the spread backtests in
 archive/energy_spreads/ and archive/ag_spreads/ use RAW and fetch_ibkr_futures().
 
 Functions
   Contract calendar
-    last_trading_day(code)            last trading day of an HO contract, e.g. HOF5
-    required_contract(after)          nearest HO contract that is still trading after a date
-    find_column(F, code)              find a contract's column whatever the year format (HOF25 / HOF5)
+    last_trading_day_of_contract(code)  last trading day of an HO contract, e.g. HOF5
+    next_contract_after_date(after)     nearest HO contract that is still trading after a date
+    find_contract_column(F, code)       find a contract's column whatever the year format (HOF25 / HOF5)
   Data loading
-    load_jet()                        EIA Gulf Coast jet fuel spot, daily $/gal
-    load_contracts(path)              HO prices, one column per contract
-  Hedge episodes
-    build_episodes(S, F, months, buffer_bd)   one buy-and-hold episode per month + weekly panel
+    load_jet_fuel_spot_data()           EIA Gulf Coast jet fuel spot, daily $/gal
+    load_ho_contracts_data(path)        HO prices, one column per contract
+  Hedge trades
+    build_trades(S, F, months, buffer_bd)   one buy-and-hold trade per month + weekly changes
   Regressions
-    regression_a(ep, lags)            hedge ratio from episode changes, HAC standard errors
-    regression_b(wk, bucket_days)     hedge ratio vs days to expiry, from weekly changes
+    regression_hold_contract_over_life(trades, lags)
+                                        regression A: hedge ratio for a 6-month hedge with no rebalancing
+    regression_DTE_impact_on_hedgeratio(wk, bucket_days)
+                                        regression B: hedge ratio by days-to-expiry bucket, from weekly changes
   Plots (shown in the notebook)
-    plot_scatter(ep, fit)             regression A scatter
-    plot_h_vs_dte(fit_b, buckets)     regression B: hedge ratio by days to expiry
+    plot_scatter(trades, fit)           regression A scatter
+    plot_h_vs_dte(buckets)              regression B: hedge ratio by days to expiry
   IBKR download (needs TWS / IB Gateway)
-    fetch_ibkr_contracts(...)         all HO contracts -> data/raw/ibkr_ho_contracts.csv
-    fetch_ibkr_futures(symbol, ...)   all contracts of any futures symbol -> data/raw/ibkr_<symbol>_*.csv
+    fetch_ibkr_contracts(...)           all HO contracts -> data/raw/ibkr_ho_contracts.csv
+    fetch_ibkr_futures(symbol, ...)     all contracts of any futures symbol -> data/raw/ibkr_<symbol>_*.csv
 
 Inputs (data/raw/)
   eia_gulf_coast_jet_fuel_spot_daily.xls   EIA Gulf Coast jet fuel spot, $/gal (EIA series EER_EPJK_PF4_RGC_DPG)
   ibkr_ho_contracts.csv       IBKR individual HO contracts, one column per contract (HOF5 ...)
                               (download with fetch_ibkr_contracts(); not in the repo)
   ibkr_<contract>_full.csv    optional longer history for a contract (e.g. ibkr_HOF5_full.csv)
-  or any CSV passed to load_contracts(), columns named like HOF5 / HOZ26
+  or any CSV passed to load_ho_contracts_data(), columns named like HOF5 / HOZ26
 Results are shown in the notebook only; nothing is written to disk.
 """
 from __future__ import annotations
@@ -65,8 +66,8 @@ BLUE, ORANGE, TEXT, TEXT2, GRID = "#257de0", "#f47230", "#191919", "#666666", "#
 
 
 # ------------------------------------------------------------------ data
-def last_trading_day(code: str) -> pd.Timestamp:
-    """Last trading day (LTD) of a NYMEX heating oil (HO) contract. HO only.
+def last_trading_day_of_contract(code: str) -> pd.Timestamp:
+    """Last trading day of a NYMEX heating oil (HO) contract.
 
     HO stops trading on the last business day of the month before the delivery month.
     U.S. federal holidays stand in for the exchange holiday calendar.
@@ -77,8 +78,8 @@ def last_trading_day(code: str) -> pd.Timestamp:
     Returns:
         pd.Timestamp of the last trading day.
     Example:
-        last_trading_day("HOF5")    -> 2024-12-31   (January 2025 contract stops at the end of December)
-        last_trading_day("HOK25")   -> 2025-04-30   (May 2025 contract)
+        last_trading_day_of_contract("HOF5")    -> 2024-12-31   (January 2025 contract stops at the end of December)
+        last_trading_day_of_contract("HOK25")   -> 2025-04-30   (May 2025 contract)
     """
     month = MONTH_CODES.index(code[2]) + 1
     yy = code[3:]
@@ -87,44 +88,37 @@ def last_trading_day(code: str) -> pd.Timestamp:
     return CustomBusinessMonthEnd(calendar=CAL).rollback(prev_month_end)
 
 
-def required_contract(after: pd.Timestamp) -> tuple[str, pd.Timestamp]:
-    """The nearest HO contract that is still trading after a given date. HO only.
-
-    Chosen from the exchange calendar, not from the data, so a contract with missing prices is
-    reported as missing rather than swapped for another one.
+def next_contract_after_date(after: pd.Timestamp) -> tuple[str, pd.Timestamp]:
+    """The nearest HO contract that is still trading after a given date.
 
     Input:
         after: pd.Timestamp; the contract's last trading day must be strictly later than this.
     Returns:
         (code, ltd): contract code with a 2-digit year, and its last trading day.
     Example:
-        required_contract(pd.Timestamp("2025-09-10")) -> ("HOV25", 2025-09-30)
-        required_contract(pd.Timestamp("2025-06-30")) -> ("HOQ25", 2025-07-31)
-            July (HON25) is skipped: its last trading day is 30 June itself, not after it.
+        next_contract_after_date(pd.Timestamp("2025-09-10")) -> ("HOV25", 2025-09-30)
     """
     m = pd.Timestamp(after.year, after.month, 1)
     while True:
         delivery = m + pd.DateOffset(months=1)
         code = f"HO{MONTH_CODES[delivery.month - 1]}{delivery.year % 100:02d}"
-        ltd = last_trading_day(code)
+        ltd = last_trading_day_of_contract(code)
         if ltd > after:
             return code, ltd
         m += pd.DateOffset(months=1)
 
 
-def find_column(F: pd.DataFrame, code: str) -> str | None:
-    """Find a contract's column in a price table, whichever way its year is written. HO only.
-
-    required_contract() writes 2-digit years (HOV25); IBKR names columns with 1 digit (HOV5).
+def find_contract_column(F: pd.DataFrame, code: str) -> str | None:
+    """Find a contract's column in a price table.
 
     Input:
-        F:    price table, one column per contract (from load_contracts()).
+        F:    price table, one column per contract (from load_ho_contracts_data()).
         code: contract code with a 2-digit year, e.g. "HOV25". A 1-digit code also works if it is a column.
     Returns:
         The matching column name, or None if the contract isn't in F.
     Example:
-        find_column(F, "HOV25") -> "HOV5"    (F has IBKR-style columns)
-        find_column(F, "HOZ19") -> None      (2019 contract not in the data)
+        find_contract_column(F, "HOV25") -> "HOV5"
+        find_contract_column(F, "HOZ19") -> None
     """
     short = code[:3] + code[-1]
     if code in F.columns:
@@ -134,7 +128,7 @@ def find_column(F: pd.DataFrame, code: str) -> str | None:
     return None
 
 
-def load_jet() -> pd.Series:
+def load_jet_fuel_spot_data() -> pd.Series:
     """Load the EIA U.S. Gulf Coast jet fuel spot price from data/raw/.
 
     Input:
@@ -142,7 +136,7 @@ def load_jet() -> pd.Series:
     Returns:
         pd.Series named "S": daily price in $/gal, indexed by date, oldest first.
     Example:
-        load_jet().tail(2)
+        load_jet_fuel_spot_data().tail(2)
             2026-11-30    3.236
             2026-12-01    3.338
     """
@@ -151,7 +145,7 @@ def load_jet() -> pd.Series:
     return s.sort_index().rename("S")
 
 
-def load_contracts(path: Path | None) -> pd.DataFrame:
+def load_ho_contracts_data(path: Path | None) -> pd.DataFrame:
     """Load HO futures daily closes, one column per contract.
 
     Input:
@@ -161,8 +155,8 @@ def load_contracts(path: Path | None) -> pd.DataFrame:
     Returns:
         pd.DataFrame: index = date, columns = contract codes (HOF5, HOG5, ...), values = $/gal.
         A contract is NaN on days it has no price.
-    Example (prices made up):
-        load_contracts(None)
+    Example:
+        load_ho_contracts_data(None)
                         HOF5    HOG5    HOH5   ...
             2024-06-03  2.40    2.39    2.37   ...
             2024-06-04  2.38    2.37    2.35   ...
@@ -178,43 +172,46 @@ def load_contracts(path: Path | None) -> pd.DataFrame:
     return ctr.sort_index()
 
 
-# ------------------------------------------------------------------ episodes
-def build_episodes(S: pd.Series, F: pd.DataFrame, months: int, buffer_bd: int):
-    """Build one buy-and-hold hedge episode per calendar month.
+# ------------------------------------------------------------------ trades
+def build_trades(S: pd.Series, F: pd.DataFrame, months: int, buffer_bd: int):
+    """Build one hedge trade per calendar month: buy one HO contract, hold it, then sell it.
 
-    Each episode starts on the month's first date with both spot and futures prices (t0), holds the
-    HO contract given by required_contract() until t0 + `months` (t1), and never rolls.
-    Episodes whose contract has no prices are skipped, with a printed note.
+    Each trade buys on the month's first date with both spot and futures prices (t0) and sells
+    `months` later (t1). The contract is the nearest one still trading `buffer_bd` business days
+    after t1, from next_contract_after_date(). Months whose contract has no prices get no trade.
+    Each trade is measured twice: over the whole holding period (buy to sell), and week by week
+    (Friday to Friday) while it is open, to see how the hedge behaves as the contract nears expiry.
 
     Input:
-        S:         jet fuel spot, from load_jet().
-        F:         HO contract prices, from load_contracts().
-        months:    hedge horizon in months, e.g. 6.
-        buffer_bd: business days the contract must keep trading after t1, e.g. 5.
+        S:         jet fuel spot, from load_jet_fuel_spot_data().
+        F:         HO contract prices, from load_ho_contracts_data().
+        months:    holding period in months, e.g. 6.
+        buffer_bd: business days the contract must keep trading after the sell date, e.g. 5.
     Returns:
-        (ep, weekly), two DataFrames:
-          ep:     one row per episode: t0, t1, contract, ltd, S0, S1, F0, F1 (prices at t0 and t1),
-                  dS = S1 - S0, dF = F1 - F0 ($/gal).
-          weekly: one row per Friday-to-Friday week inside each episode: t0, date, contract, dS, dF,
-                  DTE (calendar days to the contract's LTD), delivery_month (month letter).
-    Example (futures prices made up):
-        ep, weekly = build_episodes(S, F, months=6, buffer_bd=5)
-        ep.iloc[0]:     t0 2024-06-03, t1 2024-12-03, contract HOF5, ltd 2024-12-31,
-                        S0 2.210, S1 2.075, F0 2.40, F1 2.25, dS -0.135, dF -0.15
-        weekly.iloc[0]: t0 2024-06-03, date 2024-06-07, contract HOF5, dS 0.083, dF 0.03,
-                        DTE 207, delivery_month "F"
-        With the current data: 25 episodes and 668 weekly rows.
+        (trades, weekly), two DataFrames:
+          trades: one row per trade: t0 (buy date), t1 (sell date), contract, ltd (contract's last
+                  trading day), S0, S1 (jet fuel spot at t0 and t1), F0, F1 (futures price at t0
+                  and t1), dS = S1 - S0, dF = F1 - F0 ($/gal).
+          weekly: one row per week of each trade: t0 (identifies the trade), date (week end),
+                  contract, dS, dF (changes over that week), DTE (calendar days to the contract's
+                  last trading day), delivery_month (month letter).
+    Trades with the current data (25 trades, 668 weekly rows):
+        #   buy           contract          sell
+        1   3 Jun 2024    HOF5 (Jan 2025)   3 Dec 2024
+        2   1 Jul 2024    HOG5 (Feb 2025)   31 Dec 2024
+        ...
+        25  1 Jun 2026    HOF7 (Jan 2027)   1 Dec 2026
     """
     common = S.index.intersection(F.index)                       # dates with spot and some futures
     starts = pd.Series(common, index=common).groupby(common.to_period("M")).first()
 
-    episodes, weekly, missing = [], [], []
+    trades, weekly, missing = [], [], []
     for t0 in starts:
         t1_target = t0 + pd.DateOffset(months=months)
         if t1_target > common[-1]:
             break
-        code, ltd_c = required_contract(t1_target + buffer_bd * BDAY)
-        c = find_column(F, code)
+        code, ltd_c = next_contract_after_date(t1_target + buffer_bd * BDAY)
+        c = find_contract_column(F, code)
         if c is None:
             missing.append((t0.date(), code))
             continue
@@ -227,7 +224,7 @@ def build_episodes(S: pd.Series, F: pd.DataFrame, months: int, buffer_bd: int):
         if (t1_target - t1).days > 7:
             print(f"  skip {t0.date()}: {c} data ends {t1.date()}, before t0+H")
             continue
-        episodes.append(dict(t0=t0, t1=t1, contract=c, ltd=ltd[c],
+        trades.append(dict(t0=t0, t1=t1, contract=c, ltd=ltd[c],
                              S0=both.S.iloc[0], S1=both.S.iloc[-1], F0=both.F.iloc[0], F1=both.F.iloc[-1]))
 
         # weekly sub-sample: last common date of each Fri-ending week, plus t0 as the anchor
@@ -240,61 +237,58 @@ def build_episodes(S: pd.Series, F: pd.DataFrame, months: int, buffer_bd: int):
     if missing:
         print(f"  skipped {len(missing)} start months with no prices for the required contract "
               f"({missing[0][0]} {missing[0][1]} ... {missing[-1][0]} {missing[-1][1]})")
-    ep = pd.DataFrame(episodes)
-    ep["dS"], ep["dF"] = ep.S1 - ep.S0, ep.F1 - ep.F0
-    return ep, pd.DataFrame(weekly)
+    trades = pd.DataFrame(trades)
+    trades["dS"], trades["dF"] = trades.S1 - trades.S0, trades.F1 - trades.F0
+    return trades, pd.DataFrame(weekly)
 
 
 # ------------------------------------------------------------------ regressions
-def regression_a(ep: pd.DataFrame, lags: int):
-    """Regression A: dS = a + h*dF over the episodes, with Newey-West (HAC) standard errors.
+def regression_hold_contract_over_life(trades: pd.DataFrame, lags: int):
+    """What is the optimal hedge ratio for a 6-month hedge assuming no rebalancing?
 
-    h is the hedge ratio: gallons of HO futures per gallon of jet fuel exposure.
+    Buy h x Q / 42,000 HO contracts on the buy date and hold them unchanged until the
+    sell date. h is chosen so the total gain or loss at the end (jet fuel and futures combined) is
+    as small and steady as possible; the swings while the hedge is open don't count.
+    Use it when what matters is the final cost of the fuel you buy at the end of the hedge.
+
+    Fits dS = a + h*dF over the trades (one row per trade, buy to sell), with Newey-West (HAC)
+    standard errors. h is gallons of HO futures per gallon of jet fuel exposure.
 
     Input:
-        ep:   episodes from build_episodes().
-        lags: HAC lags. Episodes overlap by up to months-1 months, so their errors are correlated;
-              use about the overlap, e.g. 6.
+        trades: trades from build_trades().
+        lags:   HAC lags. Trades overlap by up to months-1 months, so their errors are correlated;
+                use about the overlap, e.g. 6.
     Returns:
         (fit, table):
           fit:   statsmodels regression result (fit.params["dF"] is h).
-          table: one-row DataFrame with h, HAC_SE, CI95_low, CI95_high, alpha, R2, N_episodes, HAC_lags.
-    Example:
-        fit, table = regression_a(ep, lags=6)
-        table:  h 0.783, HAC_SE 0.115, CI95 0.557 to 1.009, alpha -0.081, R2 0.815, N_episodes 25
+          table: one-row DataFrame with h, HAC_SE, CI95_low, CI95_high, alpha, R2, N_trades, HAC_lags.
     """
-    fit = sm.OLS(ep.dS, sm.add_constant(ep.dF)).fit(cov_type="HAC", cov_kwds={"maxlags": lags})
+    fit = sm.OLS(trades.dS, sm.add_constant(trades.dF)).fit(cov_type="HAC", cov_kwds={"maxlags": lags})
     return fit, pd.DataFrame([{"h": fit.params["dF"], "HAC_SE": fit.bse["dF"],
                                "CI95_low": fit.conf_int().loc["dF", 0], "CI95_high": fit.conf_int().loc["dF", 1],
-                               "alpha": fit.params["const"], "R2": fit.rsquared, "N_episodes": int(fit.nobs),
+                               "alpha": fit.params["const"], "R2": fit.rsquared, "N_trades": int(fit.nobs),
                                "HAC_lags": lags}])
 
 
-def regression_b(wk: pd.DataFrame, bucket_days: int):
-    """Regression B: how the hedge ratio changes with days to expiry, from weekly changes.
+def regression_DTE_impact_on_hedgeratio(wk: pd.DataFrame, bucket_days: int):
+    """How does DTE (days to expiry) impact hedge ratio?
 
-    Fits dS = a + h*dF + g*dF*DTE pooled over all weeks, then dS = a + h*dF separately in DTE buckets.
-    Buckets with fewer than 15 weeks are dropped. Standard errors are clustered by date, because
-    overlapping episodes share the same weeks.
+    Fits dS = a + h*dF separately in each DTE bucket, so each bucket gets its own h and R2 with no
+    assumed shape across buckets. Buckets with fewer than 15 weeks are dropped. Standard errors are clustered by date, because
+    overlapping trades share the same weeks.
 
     Input:
-        wk:          the weekly table from build_episodes().
+        wk:          the weekly table from build_trades().
         bucket_days: bucket width in days, e.g. 30 gives buckets 0-30, 30-60, ...
     Returns:
-        (fit, buckets):
-          fit:     pooled statsmodels result; fit.params has Intercept, dF (h at expiry) and
-                   dF_DTE (g, change in h per extra day to expiry).
-          buckets: one row per bucket: DTE_from, DTE_to, h, SE, R2, n_weeks, n_dates.
+        buckets: DataFrame, one row per bucket: DTE_from, DTE_to, h, SE, R2, n_weeks, n_dates.
     Example:
-        fit, buckets = regression_b(weekly, bucket_days=30)
-        fit.params:  dF 0.949, dF_DTE 0.0033   (h rises about 0.1 per 30 days further from expiry)
-        buckets:     DTE_from 0,  DTE_to 30, h 1.125, SE 0.197, R2 0.792, n_weeks 19
-                     DTE_from 30, DTE_to 60, h 1.070, SE 0.078, R2 0.814, n_weeks 107
+        buckets = regression_DTE_impact_on_hedgeratio(weekly, bucket_days=30)
+        buckets:  DTE_from 0,  DTE_to 30, h 1.125, SE 0.197, R2 0.792, n_weeks 19
+                  DTE_from 30, DTE_to 60, h 1.070, SE 0.078, R2 0.814, n_weeks 107
+                  ...
     """
-    wk = wk.assign(dF_DTE=wk.dF * wk.DTE)
-    groups = pd.factorize(wk.date)[0]
-    fit = smf.ols("dS ~ dF + dF_DTE", wk).fit(cov_type="cluster", cov_kwds={"groups": groups})
-
+    wk = wk.copy()
     edges = np.arange(0, wk.DTE.max() + bucket_days, bucket_days)
     wk["bucket"] = pd.cut(wk.DTE, edges, right=False)
     rows = []
@@ -304,7 +298,7 @@ def regression_b(wk: pd.DataFrame, bucket_days: int):
         f = smf.ols("dS ~ dF", g).fit(cov_type="cluster", cov_kwds={"groups": pd.factorize(g.date)[0]})
         rows.append(dict(DTE_from=int(b.left), DTE_to=int(b.right), h=f.params["dF"], SE=f.bse["dF"],
                          R2=f.rsquared, n_weeks=len(g), n_dates=g.date.nunique()))
-    return fit, pd.DataFrame(rows)
+    return pd.DataFrame(rows)
 
 
 # ------------------------------------------------------------------ plots
@@ -327,66 +321,60 @@ def _style(ax):
     ax.tick_params(colors=TEXT2, length=0)
 
 
-def plot_scatter(ep, fit):
-    """Show the regression A chart in the notebook: spot change vs futures change per episode.
+def plot_scatter(trades, fit):
+    """Show the regression A chart in the notebook: spot change vs futures change per trade.
 
-    Draws one dot per episode, the fitted line, a dashed h = 1 line for reference, and labels
-    the 3 episodes the fit misses most. Saves nothing to disk.
+    Draws one dot per trade, the fitted line, a dashed h = 1 line for reference, and labels
+    the 3 trades the fit misses most. Saves nothing to disk.
 
     Input:
-        ep:  episodes from build_episodes().
-        fit: the fit returned by regression_a().
+        trades: trades from build_trades().
+        fit:    the fit returned by regression_hold_contract_over_life().
     Returns:
         nothing; displays the chart.
     Example:
-        fit_a, table_a = regression_a(ep, lags=6)
-        plot_scatter(ep, fit_a)
+        fit_a, table_a = regression_hold_contract_over_life(trades, lags=6)
+        plot_scatter(trades, fit_a)
     """
     fig, ax = plt.subplots(figsize=(7.5, 6))
-    ax.scatter(ep.dF, ep.dS, s=42, color=BLUE, edgecolor="white", lw=1.2, zorder=3)
-    x = np.linspace(ep.dF.min(), ep.dF.max(), 50)
+    ax.scatter(trades.dF, trades.dS, s=42, color=BLUE, edgecolor="white", lw=1.2, zorder=3)
+    x = np.linspace(trades.dF.min(), trades.dF.max(), 50)
     ax.plot(x, fit.params["const"] + fit.params["dF"] * x, color=TEXT, lw=1.5, zorder=2)
-    lim = max(ep.dF.abs().max(), ep.dS.abs().max()) * 1.1
+    lim = max(trades.dF.abs().max(), trades.dS.abs().max()) * 1.1
     ax.plot([-lim, lim], [-lim, lim], color=TEXT2, lw=0.8, ls=(0, (3, 3)), zorder=1)
     ax.set_xlim(-lim, lim); ax.set_ylim(-lim, lim)
     ax.axhline(0, color=TEXT2, lw=0.6); ax.axvline(0, color=TEXT2, lw=0.6)
     ax.text(0.03, 0.97, f"fit: h = {fit.params['dF']:.3f}  (HAC SE {fit.bse['dF']:.3f})\n"
-            f"R² = {fit.rsquared:.3f},  N = {int(fit.nobs)} episodes\ndashed: h = 1",
+            f"R² = {fit.rsquared:.3f},  N = {int(fit.nobs)} trades\ndashed: h = 1",
             transform=ax.transAxes, va="top", fontsize=9, color=TEXT)
-    resid = (ep.dS - fit.fittedvalues).abs()
-    for _, r in ep.loc[resid.nlargest(3).index].iterrows():          # label the 3 biggest misses
+    resid = (trades.dS - fit.fittedvalues).abs()
+    for _, r in trades.loc[resid.nlargest(3).index].iterrows():          # label the 3 biggest misses
         if True:
             ax.annotate(r.t0.strftime("%b %y"), (r.dF, r.dS), xytext=(5, 3), textcoords="offset points",
                         fontsize=8, color=TEXT2)
     ax.set_xlabel("Δ HO futures, same contract, t0 -> t0+6m  ($/gal)", color=TEXT2)
     ax.set_ylabel("Δ jet fuel spot, t0 -> t0+6m  ($/gal)", color=TEXT2)
-    ax.set_title("Regression A: 6-month buy-and-hold hedge episodes", loc="left", color=TEXT, fontsize=12)
+    ax.set_title("Regression A: 6-month buy-and-hold hedge trades", loc="left", color=TEXT, fontsize=12)
     _style(ax)
     plt.show()
 
 
-def plot_h_vs_dte(fit_b, buckets):
+def plot_h_vs_dte(buckets):
     """Show the regression B chart in the notebook: hedge ratio against days to expiry.
 
-    Draws each bucket's h with its 95% CI, the pooled h + g*DTE line, and a dashed h = 1 line.
+    Draws each bucket's h with its 95% CI and a dashed h = 1 line.
     Days to expiry run right to left, so time moves toward expiry. Saves nothing to disk.
 
     Input:
-        fit_b:   the pooled fit returned by regression_b().
-        buckets: the bucket table returned by regression_b().
-    Returns:
-        nothing; displays the chart.
+        buckets: the bucket table returned by regression_DTE_impact_on_hedgeratio().
     Example:
-        fit_b, buckets = regression_b(weekly, bucket_days=30)
-        plot_h_vs_dte(fit_b, buckets)
+        buckets = regression_DTE_impact_on_hedgeratio(weekly, bucket_days=30)
+        plot_h_vs_dte(buckets)
     """
     fig, ax = plt.subplots(figsize=(8, 5))
     mid = (buckets.DTE_from + buckets.DTE_to) / 2
     ax.errorbar(mid, buckets.h, yerr=1.96 * buckets.SE, fmt="o", ms=7, color=BLUE, ecolor=BLUE,
                 elinewidth=1.5, capsize=0, mec="white", mew=1.2, zorder=3, label="h by DTE bucket (±95% CI)")
-    x = np.linspace(0, buckets.DTE_to.max(), 100)
-    ax.plot(x, fit_b.params["dF"] + fit_b.params["dF_DTE"] * x, color=ORANGE, lw=2, zorder=2,
-            label=f"pooled: h + g·DTE  (g = {fit_b.params['dF_DTE']*30:+.3f} per 30 days)")
     ax.axhline(1, color=TEXT2, lw=0.8, ls=(0, (3, 3)))
     ax.set_xlabel("days to the contract's last trading day", color=TEXT2)
     ax.set_ylabel("hedge ratio (weekly $ changes)", color=TEXT2)

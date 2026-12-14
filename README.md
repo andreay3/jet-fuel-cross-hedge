@@ -3,7 +3,7 @@
 Estimates the minimum-variance hedge ratio for hedging U.S. Gulf Coast jet fuel spot with NYMEX
 heating oil / ULSD futures (HO), for a 6-month buy-and-hold hedge in a single contract (no rolling).
 
-- `cross_hedge.ipynb`: the analysis (hedge episodes, regression A on 6-month changes, regression B on
+- `cross_hedge.ipynb`: the analysis (hedge trades, regression A on 6-month changes, regression B on
   weekly changes vs days to expiry, number of contracts, caveats)
 - `archive/` (archived, no longer maintained): z-score mean-reversion backtests on micro futures spreads,
   using IBKR individual contracts
@@ -12,7 +12,7 @@ heating oil / ULSD futures (HO), for a 6-month buy-and-hold hedge in a single co
   - `energy_spreads/gasoline_diesel_spread_backtest.ipynb`: NYMEX Micro RBOB (MRB) vs Micro NY Harbor ULSD (MHO),
     1 against 1, with the RBOB summer/winter grade switch at the rolls
   - `energy_spreads/paper_trade.py`: runs that gasoline/diesel strategy once a day on an IBKR paper account
-- `helper_functions.py`: shared functions for the notebooks (data loading, episodes, regressions, plots, IBKR download); each one is described in the file
+- `helper_functions.py`: shared functions for the notebooks (data loading, trades, regressions, plots, IBKR download); each one is described in the file
 - `data/raw/eia_gulf_coast_jet_fuel_spot_daily.xls`: EIA U.S. Gulf Coast jet fuel spot price, $/gal, daily since 1990 (public data, EIA series `EER_EPJK_PF4_RGC_DPG`)
 
 ## Data not included
