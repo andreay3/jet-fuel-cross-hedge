@@ -9,6 +9,7 @@ Functions
     next_contract_after_date(after)     nearest HO contract that is still trading after a date
     find_contract_column(F, code)       find a contract's column whatever the year format (HOF25 / HOF5)
   Data loading
+    load_eia_spot_data(filename)        any EIA series file in data/raw/ (daily spot prices, weekly stocks)
     load_jet_fuel_spot_data()           EIA Gulf Coast jet fuel spot, daily $/gal
     load_ho_contracts_data(path)        HO prices, one column per contract
   Hedge trades
@@ -171,6 +172,24 @@ def find_contract_column(F: pd.DataFrame, code: str) -> str | None:
     return None
 
 
+def load_eia_spot_data(filename: str) -> pd.Series:
+    """Load one EIA series file (the .xls from EIA's data pages: daily spot prices, weekly stocks etc.) from data/raw/.
+
+    Input:
+        filename: file name in data/raw/, e.g. "eia_gulf_coast_ulsd_spot_daily.xls".
+    Returns:
+        pd.Series: the values in the file's units ($/gal for product spot prices, $/bbl for crude, thousand
+        barrels for stocks...), indexed by date, oldest first, named after the file.
+    Example:
+        load_eia_spot_data("eia_gulf_coast_ulsd_spot_daily.xls").tail(2)
+            2026-12-07    3.210
+            2026-12-08    3.217
+    """
+    df = pd.read_excel(RAW / filename, sheet_name="Data 1", skiprows=2).dropna()
+    s = df.set_index(pd.to_datetime(df.iloc[:, 0]))[df.columns[1]].astype(float)
+    return s.sort_index().rename(Path(filename).stem)
+
+
 def load_jet_fuel_spot_data() -> pd.Series:
     """Load the EIA U.S. Gulf Coast jet fuel spot price from data/raw/.
 
@@ -183,9 +202,7 @@ def load_jet_fuel_spot_data() -> pd.Series:
             2026-11-30    3.236
             2026-12-01    3.338
     """
-    df = pd.read_excel(RAW / "eia_gulf_coast_jet_fuel_spot_daily.xls", sheet_name="Data 1", skiprows=2).dropna()
-    s = df.set_index(pd.to_datetime(df.iloc[:, 0]))[df.columns[1]].astype(float)
-    return s.sort_index().rename("S")
+    return load_eia_spot_data("eia_gulf_coast_jet_fuel_spot_daily.xls").rename("S")
 
 
 def load_ho_contracts_data(path: Path | None) -> pd.DataFrame:
