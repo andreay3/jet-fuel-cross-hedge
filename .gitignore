@@ -4,6 +4,5 @@ __pycache__/
 # IBKR / NYMEX market data: licensed, not for redistribution
 data/raw/ibkr_*.csv
 
-# paper-trading bookkeeping (account state)
-archive/energy_spreads/paper_state.json
-archive/energy_spreads/paper_log.csv
+# archived strategies, kept locally only
+archive/
