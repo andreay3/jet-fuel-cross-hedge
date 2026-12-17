@@ -23,5 +23,4 @@ IBKR only keeps contracts that expired within about the last 2 years, so a fresh
 different window from the one in the committed results.
 
 ## Requirements
-Python 3, pandas, numpy, scipy, statsmodels, matplotlib, xlrd, jupyter, arch, scikit-learn and xgboost (the last three
-only for the `in_progress` notebooks), and ib_async (only for the download).
+Python 3, pandas, numpy, scipy, statsmodels, matplotlib, xlrd, jupyter, and ib_async (only for the download).
