@@ -24,4 +24,4 @@ different window from the one in the committed results.
 
 ## Requirements
 Python 3, pandas, numpy, scipy, statsmodels, matplotlib, xlrd, jupyter, arch, scikit-learn and xgboost (the last three
-for `in_progress/spot_returns_regression.ipynb`), and ib_async (only for the download).
+only for the `in_progress` notebooks), and ib_async (only for the download).

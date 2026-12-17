@@ -312,8 +312,8 @@ def build_trades(S: pd.Series, F: pd.DataFrame, months: int, buffer_bd: int):
 def regression_hold_contract_over_life(trades: pd.DataFrame, lags: int):
     """What is the optimal hedge ratio for a 6-month hedge assuming no rebalancing?
 
-    Buy h x Q / 42,000 HO contracts on the buy date and hold them unchanged until the
-    sell date. h is chosen so the total gain or loss at the end (jet fuel and futures combined) is
+    To hedge Q gallons of jet fuel, buy h x Q / 42,000 HO contracts on the buy date and hold them
+    unchanged until the sell date. h is chosen so the total gain or loss at the end (jet fuel and futures combined) is
     as small and steady as possible; the swings while the hedge is open don't count.
     Use it when what matters is the final cost of the fuel you buy at the end of the hedge.
 
@@ -340,8 +340,8 @@ def regression_DTE_impact_on_hedgeratio(wk: pd.DataFrame, bucket_days: int):
     """How does DTE (days to expiry) impact hedge ratio?
 
     Fits dS = a + h*dF separately in each DTE bucket, so each bucket gets its own h and R2 with no
-    assumed shape across buckets. Buckets with fewer than 15 weeks are dropped. Standard errors are clustered by date, because
-    overlapping trades share the same weeks.
+    assumed shape across buckets. Buckets with fewer than 15 weeks are dropped. Standard errors are
+    clustered by date, because overlapping trades share the same weeks.
 
     Input:
         wk:          the weekly table from build_trades().
@@ -433,6 +433,8 @@ def plot_h_vs_dte(buckets):
 
     Input:
         buckets: the bucket table returned by regression_DTE_impact_on_hedgeratio().
+    Returns:
+        nothing; displays the chart.
     Example:
         buckets = regression_DTE_impact_on_hedgeratio(weekly, bucket_days=30)
         plot_h_vs_dte(buckets)
